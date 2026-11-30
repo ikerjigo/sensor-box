@@ -22,13 +22,25 @@
 #include <WiFi.h>
 #include "web_portal.h"
 
-/** Pin definitions */
-#define VOLUME_SENSOR_PIN 4   // ADC input for electret microphone module
-#define TEMP_HUMIDITY_PIN 16  // DHT11 data pin
-#define GAS_SENSOR_PIN 18     // ADC input for MQ135 (Flying-Fish module, AO pin)
-#define SPEAKER_PIN 13        // PWM speaker driver pin
-#define OLED_SDA 10           // OLED I2C data line (SDA)
-#define OLED_SCL 9            // OLED I2C clock line (SCL)
+/** Forward declarations */
+void micPullTest();
+void scanAdcPins();
+void playTone(uint32_t hz, uint32_t ms);
+bool confirmAlert(bool outOfRange, uint8_t &count, uint8_t needed);
+const char* currentAlertLabel();
+void stopSpeaker(uint32_t now);
+bool micMuted(uint32_t now);
+
+/** Definición de pines */
+#define VOLUME_SENSOR_PIN 4   // Entrada ADC del módulo de micrófono electret
+#define TEMP_HUMIDITY_PIN 6   // Pin de datos del DHT11
+#define GAS_SENSOR_PIN 5      // Entrada ADC del MQ135 (módulo Flying-Fish, pin AO).
+                              // IMPORTANTE: debe ser un pin ADC1 (GPIO1..10). Antes estaba en
+                              // GPIO18, que es ADC2, y ADC2 no es fiable con la WiFi activa
+                              // (lecturas a 0 o erróneas). Hay que mover el cable del divisor a GPIO5.
+#define SPEAKER_PIN 13        // Pin de control PWM del altavoz
+#define OLED_SDA 10           // Línea de datos I2C de la OLED (SDA)
+#define OLED_SCL 9            // Línea de reloj I2C de la OLED (SCL)
 
 /** OLED (SSD1306) configuration */
 #define SCREEN_WIDTH 128      // OLED width in pixels
@@ -36,53 +48,82 @@
 #define OLED_RESET -1         // No dedicated reset pin (share Arduino reset)
 #define OLED_ADDR_DEFAULT 0x3C // Fallback 7-bit address (0x78 on the silkscreen)
 
-/** ADC constants */
-#define ADC_RESOLUTION 4095.0   // ESP32-S3 12-bit ADC max value
-#define VREF 3.3                // Reference voltage in volts
+/** Configuración de la OLED (SSD1306) */
+#define SCREEN_WIDTH 128      // Ancho de la OLED en píxeles
+#define SCREEN_HEIGHT 64      // Alto de la OLED en píxeles (cambiar a 32 para la versión corta)
+#define OLED_RESET -1         // Sin pin de reset dedicado (comparte el reset del Arduino)
+#define OLED_ADDR_DEFAULT 0x3C // Dirección 7 bits de reserva (0x78 en el serigrafiado)
+
+/** Constantes del ADC */
+#define ADC_RESOLUTION 4095.0   // Valor máximo del ADC de 12 bits del ESP32-S3
+#define VREF 3.3                // Tensión de referencia en voltios
 
 /**
- * Noise threshold in ADC counts (hramos's tuning). The window max must clear
- * it before the average is even considered. Calibrate with the printed
- * "max / avg / p-p" values: max must be low in silence and high when noisy.
+ * Detección de ruido: constantes internas. Los ajustes principales (MIC_TOPE,
+ * MIC_TOPE_MARGEN, MIC_LECTURA_MS y MIC_BLOQUE_MS) están arriba del todo.
  */
-#define NOISE_THRESHOLD 60
+#define MIC_TOPE          600.0f  // TOPE: nivel a partir del cual pita (cuentas RMS del ADC)
+#define MIC_TOPE_MARGEN    5.0f  // Una media hasta este valor POR DEBAJO del tope se sube al tope
+#define MIC_LECTURA_MS      20   // Duración de cada lectura del micrófono (ms)
+#define MIC_BLOQUE_MS      100   // Cada cuántos ms se cierra un bloque y se decide (múltiplo de MIC_LECTURA_MS)
+#define MIC_BLOQUE_LECTURAS (MIC_BLOQUE_MS / MIC_LECTURA_MS)  // Lecturas por bloque
+
+#define MIC_LOW_CUTOFF_HZ 400.0f    // Frecuencia de corte del refuerzo de graves (Hz)
+#define MIC_LOW_BOOST 3.0f          // Ganancia de los graves (1.0 = desactivado)
+#define MIC_SAMPLE_US 100           // Periodo de muestreo fijo (us)
+#define MIC_WINDOW_SAMPLES ((int)((MIC_LECTURA_MS * 1000UL) / MIC_SAMPLE_US))  // Muestras por lectura
+
+/** Configuración del MQ135 */
+#define GAS_VCC 5.0             // Tensión de alimentación del módulo MQ135 (V)
+#define GAS_DIVIDER_RATIO 2.0   // Divisor de tensión: 10k+10k = /2; multiplicar por 2 para obtener la tensión del módulo
+#define GAS_RO_CLEAN_AIR 10000.0 // Ro aproximada en aire limpio (ohmios); necesita calibración
+#define GAS_RL 10000.0          // Resistencia de carga del módulo (ohmios)
 
 /**
- * Margin for rounding the average up to the threshold:
- * with margin 2, an average of 59 counts as 60 (triggers); 54 does not.
- */
-#define ROUND_MARGIN 2
-
-/** MQ135 configuration */
-#define GAS_ADC_MAX 4095.0      // ESP32-S3 12-bit ADC
-#define GAS_VREF 3.3            // Reference voltage
-#define GAS_DIVIDER_RATIO 2.0   // Voltage divider: 10k+10k = /2, so multiply by 2 to get module voltage
-#define GAS_RO_CLEAN_AIR 10000.0 // Approximate Ro in clean air (ohms) - needs calibration
-#define GAS_RL 10000.0          // Load resistor on module (ohms)
-
-/**
- * Air-quality index thresholds on Rs/Ro (lower ratio = more gas = worse).
- * Great >= 0.55, Good >= 0.35, Bad >= 0.20, otherwise Worse.
- * Lowered so clean air (~0.45 here) does not read "Bad"; tune as needed.
+ * Umbrales del índice de calidad del aire sobre Rs/Ro (a menor cociente,
+ * más gas y peor aire). Great >= 0.55, Good >= 0.35, Bad >= 0.20; el resto es
+ * Worse. Se bajaron para que el aire limpio (~0.45 aquí) no marque "Bad";
+ * ajústalos según tu sensor.
  */
 #define AQ_GREAT_THRESHOLD 0.55
 #define AQ_GOOD_THRESHOLD  0.35
 #define AQ_BAD_THRESHOLD   0.20
 
+/**
+ * Umbrales de alerta de los sensores. Cuando un valor sale de estos rangos se
+ * muestra una alerta en la OLED y suena el altavoz, igual que con el ruido.
+ * Ajústalos a tu entorno.
+ */
+#define TEMP_HIGH_C     30.0f   // Temperatura máxima antes de alertar (ºC)
+#define TEMP_LOW_C       5.0f   // Temperatura mínima antes de alertar (ºC)
+#define HUM_HIGH_PCT    70.0f   // Humedad máxima antes de alertar (%)
+#define HUM_LOW_PCT     20.0f   // Humedad mínima antes de alertar (%)
+#define GAS_ALERT_RATIO  0.20f  // Rs/Ro por debajo del cual se alerta (aire "Worse")
+
 /** Sequence limits */
 #define MAX_STEPS 32            // Max steps in a beep sequence
 
 /** Read scheduling (decoupled, non-blocking) */
-const uint32_t MIC_INTERVAL_MS = 100;  // How often the mic is measured (ms)
+const uint32_t MIC_INTERVAL_MS = MIC_LECTURA_MS; // Cada cuánto se hace una lectura del micro (ms): una tras otra, sin huecos
 const uint32_t MIC_WINDOW_MS = 20;     // Mic sampling window length (ms)
 const uint32_t DHT_INTERVAL_MS = 2000; // How often the DHT11 is read (ms)
+const uint32_t DHT_RETRY_MS = 1000;    // Wait before retrying a failed DHT read (ms)
 const uint32_t GAS_INTERVAL_MS = 1000; // How often the MQ135 is read (ms)
 const uint32_t PRINT_INTERVAL_MS = 1000; // How often all values are printed together (ms)
 const uint32_t DISPLAY_SWITCH_MS = 2000; // How often the OLED switches value pairs (ms)
 const uint32_t DISPLAY_REFRESH_MS = 150; // How often the OLED is redrawn (ms) - enables flashing
+const uint32_t DISPLAY_REFRESH_ALERT_MS = 100; // Refresh while alert flashes (ms)
+const uint32_t DISPLAY_REFRESH_NORMAL_MS = 500; // Refresh in normal pages (ms)
 const uint32_t ALERT_FLASH_MS = 200;     // Alert flash half-period (ms)
 const uint32_t ALERT_HOLD_MS = 5000;     // Alarm stays active this long after last noise (ms)
+const uint32_t SPEAKER_GUARD_MS = 400;   // Ignore mic this long after a beep ends (ms)
+const uint32_t BEEP_GAP_MS = 1500;       // Silence between beep sequences (ms)
+const uint32_t MIC_WARMUP_MS = 5000;      // Microphone warmup: don't alert at startup (ms)
 const uint8_t MAX_READ_RETRIES = 3;    // Retry attempts for DHT reads
+const uint8_t SENSOR_ALERT_CONFIRM = 2;  // Sensor alert confirmations needed
+
+/** OLED display mode: 0 = alternate pages, 1 = mic-only page */
+#define OLED_SOLO_MIC 0
 
 /** DHT sensor type */
 #define DHT_TYPE DHT11
@@ -97,47 +138,72 @@ DHT dht(TEMP_HUMIDITY_PIN, DHT_TYPE);
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 uint8_t oledAddr = OLED_ADDR_DEFAULT; // Actual address, set by the I2C scan
 
-/** Sequencer state */
+/** Estado del secuenciador de pitidos */
 struct Step { uint32_t hz; uint32_t ms; };
 Step seq[MAX_STEPS];
-int seqLen = 0;      // Number of steps in current sequence
-int seqPos = 0;      // Current step index
-bool playing = false; // True while a sequence is active
-unsigned long stepStart = 0; // Timestamp of current step start
+int seqLen = 0;      // Número de pasos de la secuencia actual
+int seqPos = 0;      // Índice del paso actual
+bool playing = false; // Verdadero mientras hay una secuencia activa
+bool testToneActive = false; // Verdadero mientras suena un tono de auto-test por serie
+unsigned long stepStart = 0; // Marca de tiempo del inicio del paso actual
+uint32_t lastSpeakerEnd = 0; // Marca de tiempo en la que terminó la última secuencia
 
-/** Timestamps of the last read of each sensor */
+/** Marcas de tiempo de la última lectura de cada sensor */
 uint32_t lastMicRead = 0;
 uint32_t lastDhtRead = 0;
 uint32_t lastGasRead = 0;
 uint32_t lastPrint = 0;
 uint32_t lastPageSwitch = 0;
 uint32_t lastDisplay = 0;
-uint8_t  displayPage = 0;   // 0 = Mic + Air, 1 = Temp + Hum
-bool     alertActive = false; // True while the noise level is above the threshold
-uint32_t lastNoiseTime = 0;   // Timestamp of last noise trigger
-bool     alarmLatched = false; // Latches true after first trigger, cleared after hold
+uint8_t  displayPage = 0;   // 0 = Mic + Aire, 1 = Temp + Humedad
+bool     alertActive = false; // Alerta de ruido activa
+bool     tempAlert   = false; // Alerta de temperatura activa
+bool     humAlert    = false; // Alerta de humedad activa
+bool     gasAlert    = false; // Alerta de gas activa
+uint8_t  tempAlertCount = 0;  // Lecturas seguidas de temperatura fuera de rango
+uint8_t  humAlertCount  = 0;  // Lecturas seguidas de humedad fuera de rango
+uint8_t  gasAlertCount  = 0;  // Lecturas seguidas de gas fuera de rango
+uint32_t lastNoiseTime = 0;   // Marca de tiempo del último disparo por ruido
+bool     alarmLatched = false; // Se activa tras el primer disparo y se limpia al terminar el mantenimiento
+uint8_t  dhtFailCount = 0;     // Fallos consecutivos del DHT en el ciclo actual
+uint32_t bootTime = 0;         // Momento de arranque, para el calentamiento del micrófono
+bool     verboseMic = false;   // Diagnóstico: imprime el micrófono cada ventana por serie
+float    noiseThreshold = MIC_TOPE;  // Tope fijo con el que se compara (= MIC_TOPE); se conserva por si la web lo lee
+float    ambientLevel = 0.0f;  // YA NO SE USA (antes era el fondo aprendido); se conserva por si la web lo lee
+float    micBlockSum = 0.0f;   // Suma de las lecturas del bloque en curso
+float    micBlockMax = 0.0f;   // Lectura más alta del bloque en curso (diagnóstico)
+uint8_t  micBlockCount = 0;    // Lecturas acumuladas en el bloque en curso
+bool     micBlockOver = false; // Verdadero si alguna lectura del bloque en curso superó el tope
+float    micAvg = 0.0f;        // Media del último bloque cerrado (cuentas RMS)
+float    micPeakHold = 0.0f;   // Lectura más alta desde el último refresco de la OLED (así no se pierden sonidos cortos)
+const char* micState = "calentando"; // Estado para la OLED: calentando / altavoz / bajo tope / pico suelto / ALARMA
 
-/** Latest sensor values, kept so all can be printed together */
-int   micLevel      = 0;      // Decision level compared to NOISE_THRESHOLD
-int   micMax        = 0;      // Window maximum (diagnostic)
-int   micAvg        = 0;      // Window average (diagnostic)
-int   micP2P        = 0;      // Window peak-to-peak (diagnostic)
-float micVoltage    = 0.0;    // Voltage of the decision level
-int   micBaseline   = -1;     // Resting DC offset of the mic, -1 = not set yet
-float dhtHumidity   = NAN;    // Last valid humidity
-float dhtTemperature = NAN;   // Last valid temperature
-bool  dhtValid      = false;  // Whether a valid DHT reading is available
-float gasVoltage    = 0.0;    // Last MQ135 AO voltage
-float gasRsRo       = 0.0;    // Last MQ135 Rs/Ro ratio
+/** Últimos valores de los sensores, guardados para imprimirlos todos juntos */
+int   micLevel      = 0;      // Nivel del último bloque: su media, o el tope si la regla lo sube al tope
+int   micRms        = 0;      // Valor eficaz (RMS) de la ventana (diagnóstico)
+float micRmsF       = 0.0f;   // RMS sin redondear, ya con Graves reforzados (decide la alarma)
+float micRmsLow     = 0.0f;   // RMS de la banda grave SIN reforzar (diagnóstico)
+float micRmsHigh    = 0.0f;   // RMS de la banda aguda (diagnóstico)
+uint32_t micRate    = 0;      // Frecuencia de muestreo real de la última ventana, en Hz (diagnóstico)
+int   micP2P        = 0;      // Pico a pico de la ventana (diagnóstico)
+int   micMin        = 0;      // Mínimo crudo de la ventana (diagnóstico)
+int   micMax        = 0;      // Máximo crudo de la ventana (diagnóstico)
+int   micMean       = 0;      // Media cruda de la ventana (diagnóstico)
+float micVoltage    = 0.0;    // Tensión eficaz (RMS) de la ventana
+float dhtHumidity   = NAN;    // Última humedad válida
+float dhtTemperature = NAN;   // Última temperatura válida
+bool  dhtValid      = false;  // Indica si hay una lectura válida del DHT
+float gasVoltage    = 0.0;    // Última tensión AO del MQ135
+float gasRsRo       = NAN;    // Último cociente Rs/Ro del MQ135 (NAN hasta la primera lectura; con 0.0 salía "Worse" al arrancar)
 
 /**
- * @brief Initialize the LEDC timer and attach speaker pin
- * Sets up 2kHz PWM on the speaker channel, starts with tone off.
+ * @brief Inicializa el temporizador LEDC y asocia el pin del altavoz.
+ * Configura PWM de 2 kHz en el canal del altavoz y lo deja apagado.
  */
 void spkInit() {
-  ledcSetup(SPK_CH, 2000, 8);   // channel 0, 2kHz, 8-bit resolution
+  ledcSetup(SPK_CH, 2000, 8);   // Canal 0, 2 kHz, resolución de 8 bits
   ledcAttachPin(SPEAKER_PIN, SPK_CH);
-  ledcWriteTone(SPK_CH, 0);     // speaker off
+  ledcWriteTone(SPK_CH, 0);     // Altavoz apagado
 }
 
 /**
@@ -240,144 +306,164 @@ void setup() {
   webSetup();  // Connect to saved Wi-Fi, or raise the "ESP32-Setup" portal
 }
 
-/** Result of a microphone sampling window */
+/** Resultado de una ventana de muestreo del micrófono */
 struct MicWindow {
-  int maxLevel;    // Maximum |sample - DC baseline| in the window
-  int avgLevel;    // Average |sample - DC baseline| in the window
-  int peakToPeak;  // Raw peak-to-peak amplitude (diagnostic only)
+  int rms;          // Valor eficaz redondeado (diagnóstico)
+  float rmsF;       // Valor eficaz sin redondear (decisión y umbral)
+  int peakToPeak;   // Amplitud pico a pico sin procesar (diagnóstico)
+  int minValue;     // Mínimo crudo de la ventana (diagnóstico)
+  int maxValue;     // Máximo crudo de la ventana (diagnóstico)
+  int meanValue;    // Media cruda de la ventana (diagnóstico)
+  float rmsLow;     // RMS de la banda grave sin reforzar (diagnóstico)
+  float rmsHigh;    // RMS de la banda aguda (diagnóstico)
+  uint32_t sampleRate; // Frecuencia de muestreo real conseguida, en Hz (diagnóstico)
 };
 
 /**
- * @brief Sample the microphone for one window, removing the DC bias.
- * The resting offset is tracked with a slow exponential moving average; each
- * sample is converted to its absolute deviation from that offset. This keeps
- * hramos's max + average confirmation working even though the electret module
- * has a DC bias (the raw mean would otherwise sit far above the threshold and
- * trigger constantly).
- * @return MicWindow with AC max/average levels and the raw peak-to-peak
+ * @brief Muestrea el micrófono durante una ventana y calcula su nivel de ruido.
+ *
+ * Cambios respecto a la versión anterior (el micrófono oía mucho más los agudos
+ * que los graves):
+ *  1) Muestreo a frecuencia FIJA (MIC_SAMPLE_US = 100 us, 10 kHz). Antes se leía
+ *     el ADC lo más rápido posible y la frecuencia real dependía de la carga de
+ *     la WiFi; con una frecuencia fija el filtro de abajo se comporta siempre igual.
+ *  2) Refuerzo de graves. El módulo electret (condensador de acoplo + cápsula
+ *     pequeña) entrega mucha menos señal por debajo de unos 300-400 Hz. Se aplica
+ *     un filtro de un polo que separa la banda grave (< MIC_LOW_CUTOFF_HZ) y se
+ *     le suma una ganancia extra (MIC_LOW_BOOST) antes de calcular el RMS. Es una
+ *     ecualización: no crea señal que el hardware no entregue, pero iguala la
+ *     respuesta de graves y agudos para que el umbral valga para ambos.
+ *  3) La continua se sigue eliminando restando la media de la propia ventana, así
+ *     que no hay deriva del offset. Se guardan las muestras en un búfer para poder
+ *     hacerlo en dos pasadas.
+ *
+ * Además de rmsF (RMS ya ecualizado, el que decide la alarma) se devuelven el RMS
+ * de la banda grave y de la aguda SIN refuerzo (rmsLow / rmsHigh): sirven para
+ * ver con la tecla 'd' cuánto más flojos llegan los graves y ajustar MIC_LOW_BOOST.
+ *
+ * El valor devuelto está en cuentas del ADC (no se multiplica por sqrt(2) ni
+ * por ninguna ganancia de pantalla): el umbral se compara directamente con rmsF.
+ *
+ * @return MicWindow con el RMS, el RMS por bandas y el pico a pico
  */
 MicWindow readMicWindow() {
+  static int16_t samples[MIC_WINDOW_SAMPLES];  // Muestras crudas de la ventana
+
+  // Pasada 1: captura a frecuencia fija. 'next' marca el instante de cada
+  // muestra; si analogRead() tardara más que el periodo, el bucle simplemente
+  // va todo lo rápido que puede (no se bloquea).
+  uint32_t start = micros();
+  uint32_t next = start;
+  for (int i = 0; i < MIC_WINDOW_SAMPLES; i++) {
+    while ((int32_t)(micros() - next) < 0) { }  // espera activa al siguiente instante
+    samples[i] = (int16_t)analogRead(VOLUME_SENSOR_PIN);
+    next += MIC_SAMPLE_US;
+  }
+  uint32_t elapsedUs = micros() - start;
+
+  // Mínimo, máximo y media de la ventana (la media es la continua del módulo).
   int minValue = 4095;
   int maxValue = 0;
-  int maxLevel = 0;
   uint32_t sum = 0;
-  uint32_t sumLevel = 0;
-  uint32_t count = 0;
-  uint32_t start = micros();
-  const uint32_t windowUs = MIC_WINDOW_MS * 1000UL;
-
-  while (micros() - start < windowUs) {
-    int value = analogRead(VOLUME_SENSOR_PIN);
-    if (value < minValue) minValue = value;
-    if (value > maxValue) maxValue = value;
-    sum += value;
-
-    if (micBaseline >= 0) {
-      int level = abs(value - micBaseline);
-      if (level > maxLevel) maxLevel = level;
-      sumLevel += level;
-    }
-    count++;
+  for (int i = 0; i < MIC_WINDOW_SAMPLES; i++) {
+    int v = samples[i];
+    if (v < minValue) minValue = v;
+    if (v > maxValue) maxValue = v;
+    sum += (uint32_t)v;
   }
+  float mean = (float)sum / (float)MIC_WINDOW_SAMPLES;
 
-  int mean = (count > 0) ? (int)(sum / count) : 0;
+  // Coeficiente del filtro paso bajo de un polo: alpha = dt / (RC + dt).
+  const float dt = (float)MIC_SAMPLE_US / 1000000.0f;
+  const float rc = 1.0f / (2.0f * (float)PI * MIC_LOW_CUTOFF_HZ);
+  const float alpha = dt / (rc + dt);
+
+  // Pasada 2: se quita la continua, se separa la banda grave (lp) de la aguda
+  // (hp = señal - lp) y se acumula la energía de la señal ecualizada.
+  float lp = 0.0f;               // Salida del paso bajo (graves)
+  double sumSqBoost = 0.0;       // Energía de la señal con los graves reforzados
+  double sumSqLow = 0.0;         // Energía de la banda grave sin reforzar
+  double sumSqHigh = 0.0;        // Energía de la banda aguda
+  for (int i = 0; i < MIC_WINDOW_SAMPLES; i++) {
+    float a = (float)samples[i] - mean;          // componente alterna
+    lp += alpha * (a - lp);                      // graves
+    float hp = a - lp;                           // agudos
+    float boosted = a + (MIC_LOW_BOOST - 1.0f) * lp;  // graves x MIC_LOW_BOOST, agudos x1
+    sumSqBoost += (double)boosted * (double)boosted;
+    sumSqLow   += (double)lp * (double)lp;
+    sumSqHigh  += (double)hp * (double)hp;
+  }
 
   MicWindow result;
-  result.maxLevel = maxLevel;
-  result.avgLevel = (count > 0) ? (int)(sumLevel / count) : 0;
   result.peakToPeak = maxValue - minValue;
-
-  // Track the resting DC offset slowly: follows drift, ignores short noise
-  if (micBaseline < 0) {
-    micBaseline = mean;
-  } else {
-    micBaseline = (micBaseline * 7 + mean) / 8;
-  }
+  result.minValue = minValue;
+  result.maxValue = maxValue;
+  result.meanValue = (int)(mean + 0.5f);
+  result.rmsF = (float)sqrt(sumSqBoost / (double)MIC_WINDOW_SAMPLES);
+  result.rms = (int)(result.rmsF + 0.5f);
+  result.rmsLow = (float)sqrt(sumSqLow / (double)MIC_WINDOW_SAMPLES);
+  result.rmsHigh = (float)sqrt(sumSqHigh / (double)MIC_WINDOW_SAMPLES);
+  result.sampleRate = (elapsedUs > 0)
+      ? (uint32_t)((uint64_t)MIC_WINDOW_SAMPLES * 1000000ULL / elapsedUs) : 0;
 
   return result;
 }
 
-/** Final decision of the max + average algorithm */
-struct MicDecision {
-  int level;    // Final level compared to the threshold
-  bool trigger; // true if the speaker should be triggered
-};
-
 /**
- * @brief Apply the max + average confirmation rule (hramos's logic).
- * Operates on the DC-removed levels from readMicWindow().
- * - If the max does not clear the threshold: no trigger, keep the max.
- * - If the max clears the threshold, the average decides:
- *   - avg > threshold: keep the average and trigger.
- *   - avg within ROUND_MARGIN below the threshold: round up and trigger.
- *   - avg well below the threshold (e.g. 54, 49...): do not trigger.
- * @param w The sampled window
- * @return The decision level and whether to trigger
- */
-MicDecision decideMicLevel(const MicWindow &w) {
-  if (w.maxLevel <= NOISE_THRESHOLD) {
-    return { w.maxLevel, false };
-  }
-  if (w.avgLevel > NOISE_THRESHOLD) {
-    return { w.avgLevel, true };
-  }
-  if (w.avgLevel >= NOISE_THRESHOLD - ROUND_MARGIN) {
-    return { NOISE_THRESHOLD, true };
-  }
-  return { w.avgLevel, false };
-}
-
-/**
- * @brief Read DHT11 with retry logic
- * Returns true on success, false on failure (NaN values)
- * @param humidity output parameter for humidity reading
- * @param temperature output parameter for temperature reading
- * @return true if read successful, false otherwise
+ * @brief Lee el DHT11 una vez, forzando una lectura real del sensor.
+ * Devuelve true si todo va bien y false si falla. La planificación de los
+ * reintentos la hace loop(), así que esta función nunca se bloquea mucho.
+ * @param humidity parámetro de salida con la humedad
+ * @param temperature parámetro de salida con la temperatura
+ * @return true si la lectura es correcta, false en caso contrario
  */
 bool readDHT(float& humidity, float& temperature) {
-  for (uint8_t attempt = 1; attempt <= MAX_READ_RETRIES; attempt++) {
-    float h = dht.readHumidity();
-    float t = dht.readTemperature();
-
-    if (!isnan(h) && !isnan(t)) {
-      humidity = h;
-      temperature = t;
-      return true;
-    }
-
-    if (attempt < MAX_READ_RETRIES) {
-      delay(200);  // Brief pause between retries
-    }
+  // DHT::read(true) fuerza la lectura real; readHumidity() y readTemperature()
+  // devuelven después el valor en caché. Sin forzar, la librería Adafruit
+  // devuelve el resultado anterior durante hasta 2 s, de modo que reintentar
+  // en un bucle rápido seguiría devolviendo el mismo fallo.
+  if (!dht.read(true)) {
+    return false;
   }
-  return false;
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (isnan(h) || isnan(t)) {
+    return false;
+  }
+
+  humidity = h;
+  temperature = t;
+  return true;
 }
 
 /**
- * @brief Read MQ135 gas sensor (AO pin via voltage divider)
- * Returns sensor voltage and estimated Rs/Ro ratio
- * @param gasVoltage output: sensor voltage at AO (0-5V)
- * @param rsRoRatio output: Rs/Ro ratio (lower = more gas)
- * @return true always (analog read never fails)
+ * @brief Lee el sensor de gas MQ135 (pin AO mediante divisor de tensión).
+ * Devuelve la tensión del sensor y el cociente Rs/Ro estimado. Las lecturas
+ * fuera de rango se devuelven como NaN para que se muestren como "--" en vez
+ * de un "Worse" falso.
+ * @param gasVoltage salida: tensión AO del sensor (0-GAS_VCC)
+ * @param rsRoRatio salida: cociente Rs/Ro (más bajo = más gas)
+ * @return true si la lectura es válida, false si está fuera de rango
  */
 bool readMQ135(float& gasVoltage, float& rsRoRatio) {
-  int adcValue = analogRead(GAS_SENSOR_PIN);
+  // analogReadMilliVolts() aplica la calibración del ADC del ESP32, así que no
+  // hace falta suponer una escala completa de 3.3 V.
+  float vPin = analogReadMilliVolts(GAS_SENSOR_PIN) / 1000.0f;
 
-  // Convert ADC to voltage at ESP32 pin (0-3.3V)
-  float vPin = (adcValue / GAS_ADC_MAX) * GAS_VREF;
-
-  // Convert back to module AO voltage (reverse voltage divider)
+  // Convertir de vuelta a la tensión AO del módulo (invirtiendo el divisor)
   gasVoltage = vPin * GAS_DIVIDER_RATIO;
 
-  // Calculate sensor resistance Rs from voltage divider with RL
+  // Calcular la resistencia del sensor Rs a partir del divisor con RL:
   // Vout = Vcc * RL / (Rs + RL)  =>  Rs = RL * (Vcc - Vout) / Vout
-  // where Vout = gasVoltage, Vcc = 5V (module supply)
-  if (gasVoltage > 0.01) {
-    rsRoRatio = (GAS_RL * (5.0 - gasVoltage) / gasVoltage) / GAS_RO_CLEAN_AIR;
+  // donde Vout = gasVoltage y Vcc = GAS_VCC (alimentación del módulo).
+  if (gasVoltage <= 0.01f || gasVoltage >= GAS_VCC - 0.01f) {
+    rsRoRatio = NAN;
   } else {
-    rsRoRatio = 0;
+    rsRoRatio = (GAS_RL * (GAS_VCC - gasVoltage) / gasVoltage) / GAS_RO_CLEAN_AIR;
   }
 
-  return true;
+  return !isnan(rsRoRatio);
 }
 
 /**
@@ -488,60 +574,176 @@ void updateDisplay() {
 }
 
 /**
- * @main_loop Main application loop
- * Decoupled, non-blocking scheduling:
- * - Microphone measured every MIC_INTERVAL_MS (triggers speaker on noise)
- * - DHT11 read every DHT_INTERVAL_MS
- * - MQ135 read every GAS_INTERVAL_MS
- * The speaker sequencer is driven by millis(), no long blocking delays.
+ * @brief loop() principal de la aplicación.
+ * La planificación se basa en millis():
+ * - Micrófono cada MIC_INTERVAL_MS (pico + antirrebote controlan el altavoz)
+ * - DHT11 cada DHT_INTERVAL_MS, con reintentos sin bloqueo
+ * - MQ135 cada GAS_INTERVAL_MS
+ * - Portal/panel web atendido en cada iteración
+ * El secuenciador del altavoz también se basa en millis(), sin bloqueos largos.
  */
 void loop() {
-  webLoop();  // Service the Wi-Fi portal / web dashboard
+  webLoop();  // Atiende el portal WiFi / panel web
+
+  // Comandos de diagnóstico por puerto serie:
+  //   b = pitido de 1 kHz, l = 300 Hz, h = 4 kHz, d = diagnóstico detallado
+  //   OJO: el altavoz pequeño apenas emite 300 Hz (y el PWM es una onda cuadrada
+  //   con armónicos agudos), así que 'l' NO sirve para medir la respuesta de
+  //   graves del micrófono. Para eso, compara lo= y hi= con 'd' hablando grave
+  //   ("uuuu") y agudo ("iiii") a la misma distancia y volumen.
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 'b' || c == 'B') {
+      Serial.println("Autotest: tono de 1 kHz durante 1 s");
+      playTone(1000, 1000);
+    } else if (c == 'l' || c == 'L') {
+      Serial.println("Autotest: tono de 300 Hz durante 1 s");
+      playTone(300, 1000);
+    } else if (c == 'h' || c == 'H') {
+      Serial.println("Autotest: tono de 4 kHz durante 1 s");
+      playTone(4000, 1000);
+    } else if (c == 'd' || c == 'D') {
+      verboseMic = !verboseMic;
+      Serial.printf("Diagnóstico detallado del micrófono: %s\n", verboseMic ? "ON" : "OFF");
+    } else if (c == 'p' || c == 'S') {
+      Serial.println("Prueba de flotación del pin del micrófono:");
+      micPullTest();
+    } else if (c == 's' || c == 'S') {
+      scanAdcPins();
+    } else if (c == 't' || c == 'T') {
+      Serial.println("Autotest: tono de 1 kHz + escaneo de pines ADC");
+      playTone(1000, 3000);
+      scanAdcPins();
+    } else if (c == 'q' || c == 'Q') {
+      float h, t;
+      bool ok = readDHT(h, t);
+      if (ok) {
+        Serial.printf("DHT11 OK: Hum=%.1f%% Temp=%.1f C\n", h, t);
+      } else {
+        Serial.println("DHT11: fallo de lectura");
+      }
+    } else if (c == 'a' || c == 'A') {
+      Serial.println("Autotest: secuencia de alarma (600-1000 Hz)");
+      playSequence();
+      testToneActive = true;
+    } else if (c == 'w' || c == 'W') {
+      Serial.println("Apagando WiFi para probar el DHT...");
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      delay(500);
+      float h, t;
+      bool ok = readDHT(h, t);
+      if (ok) {
+        Serial.printf("DHT11 sin WiFi OK: Hum=%.1f%% Temp=%.1f C\n", h, t);
+      } else {
+        Serial.println("DHT11 sin WiFi: fallo de lectura");
+      }
+    }
+  }
 
   uint32_t now = millis();
 
-  // Advance to the next step when the current one is done
+  // Avanzar al siguiente paso cuando termine el actual
   if (playing && now - stepStart >= seq[seqPos].ms) {
     seqPos++;
     if (seqPos >= seqLen) {
-      ledcWriteTone(SPK_CH, 0);
-      playing = false;
+      stopSpeaker(millis());
     } else {
       startStep();
     }
   }
 
-  // Microphone: max + average confirmation window (fast, drives the speaker)
+  // Micrófono: lecturas de MIC_LECTURA_MS agrupadas en bloques de MIC_BLOQUE_MS.
+  // Al cerrar el bloque, si alguna lectura superó MIC_TOPE se hace la media y se
+  // aplica la regla del tope (explicada arriba del todo del archivo).
+  now = millis();
   if (now - lastMicRead >= MIC_INTERVAL_MS) {
     lastMicRead = now;
 
     MicWindow window = readMicWindow();
-    MicDecision decision = decideMicLevel(window);
+    now = millis(); // la lectura ha hecho avanzar el tiempo
 
-    micLevel   = decision.level;
-    micMax     = window.maxLevel;
-    micAvg     = window.avgLevel;
+    micRms     = window.rms;
+    micRmsF    = window.rmsF;
+    micRmsLow  = window.rmsLow;
+    micRmsHigh = window.rmsHigh;
+    micRate    = window.sampleRate;
     micP2P     = window.peakToPeak;
-    micVoltage = (micLevel / ADC_RESOLUTION) * VREF;
+    micMin     = window.minValue;
+    micMax     = window.maxValue;
+    micMean    = window.meanValue;
+    micVoltage = (window.rmsF / ADC_RESOLUTION) * VREF;
 
-    if (decision.trigger) {
-      lastNoiseTime = now;
-      alarmLatched = true;
-    }
-    alertActive = alarmLatched && (now - lastNoiseTime < ALERT_HOLD_MS);
+    bool micReady = (uint32_t)(now - bootTime) >= MIC_WARMUP_MS;
+    bool muted = micMuted(now);
 
-    if (alertActive) {
-      if (!playing) {
-        playSequence();
-      }
+    if (muted || !micReady) {
+      // Durante el calentamiento, o mientras suena el altavoz (y su cola), el
+      // micro no vale: se descarta el bloque en curso para no mezclar lecturas.
+      micState = micReady ? "altavoz" : "calentando";
+      micBlockSum = 0.0f;
+      micBlockMax = 0.0f;
+      micBlockCount = 0;
+      micBlockOver = false;
     } else {
-      ledcWriteTone(SPK_CH, 0);
-      playing = false;
+      micBlockSum += window.rmsF;
+      if (window.rmsF > micPeakHold) micPeakHold = window.rmsF;  // pico para la OLED
+      if (window.rmsF > micBlockMax) micBlockMax = window.rmsF;
+      if (window.rmsF > MIC_TOPE) micBlockOver = true;  // alguna lectura superó el tope
+      micBlockCount++;
+
+      if (micBlockCount >= MIC_BLOQUE_LECTURAS) {
+        // Bloque completo: se hace la media y se decide si ha llegado al tope.
+        float avg = micBlockSum / (float)micBlockCount;
+        float level = avg;
+        bool reached = false;          // Verdadero si este bloque cuenta como "llegó al tope"
+        if (micBlockOver) {            // la media solo cuenta si alguna lectura superó el tope
+          if (avg >= MIC_TOPE) {
+            reached = true;            // supera el tope: se deja igual
+          } else if (avg >= MIC_TOPE - MIC_TOPE_MARGEN) {
+            level = MIC_TOPE;          // cerca del tope (p. ej. 55..59 con tope 60): se sube al tope
+            reached = true;
+          }
+        }
+
+        micAvg = avg;
+        micLevel = (int)(level + 0.5f);
+        micState = reached ? "ALARMA" : (micBlockOver ? "pico suelto" : "bajo tope");
+        if (reached) {
+          lastNoiseTime = now;         // renueva el mantenimiento de la alarma
+          alarmLatched = true;
+        }
+
+        // Diagnóstico detallado: una línea por bloque (se activa con la tecla 'd').
+        if (verboseMic) {
+          // max = lectura más alta del bloque; avg = media; lvl = nivel tras la
+          // regla del tope; lo/hi = graves (sin reforzar) y agudos; fs = muestreo real.
+          Serial.printf("[%lu] MIC max=%-5.1f avg=%-5.1f lvl=%-4d tope=%-5.1f %s lo=%-4.1f hi=%-4.1f p-p=%-4d raw[%d..%d] media=%-4d fs=%luHz\n",
+                        (unsigned long)now, micBlockMax, avg, micLevel, (float)MIC_TOPE,
+                        reached ? "ALARMA" : (micBlockOver ? "pico suelto" : "bajo tope"),
+                        window.rmsLow, window.rmsHigh,
+                        micP2P, micMin, micMax, micMean,
+                        (unsigned long)window.sampleRate);
+        }
+
+        micBlockSum = 0.0f;
+        micBlockMax = 0.0f;
+        micBlockCount = 0;
+        micBlockOver = false;
+      }
+    }
+
+    // La alarma de ruido sigue activa ALERT_HOLD_MS tras el último bloque que llegó al tope.
+    alertActive = alarmLatched && ((uint32_t)(now - lastNoiseTime) < ALERT_HOLD_MS);
+    if (!alertActive) {
+      // Se acaba el mantenimiento del ruido; el altavoz lo gestiona el bloque
+      // común de alertas, por si otra alerta sigue activa.
       alarmLatched = false;
     }
   }
 
-  // DHT11: temperature and humidity (slow, updates the stored values)
+  // DHT11: temperatura y humedad (lento, con reintentos sin bloqueo)
+  now = millis();
   if (now - lastDhtRead >= DHT_INTERVAL_MS) {
     lastDhtRead = now;
 
@@ -550,55 +752,241 @@ void loop() {
       dhtHumidity = humidity;
       dhtTemperature = temperature;
       dhtValid = true;
+      dhtFailCount = 0;
+
+      // Alertas de temperatura y humedad (solo con una lectura válida).
+      // Se confirman con dos lecturas seguidas fuera de rango para que un
+      // valor raro aislado no encienda la alarma.
+      tempAlert = confirmAlert((dhtTemperature > TEMP_HIGH_C) ||
+                               (dhtTemperature < TEMP_LOW_C),
+                               tempAlertCount, SENSOR_ALERT_CONFIRM);
+      humAlert  = confirmAlert((dhtHumidity > HUM_HIGH_PCT) ||
+                               (dhtHumidity < HUM_LOW_PCT),
+                               humAlertCount, SENSOR_ALERT_CONFIRM);
     } else {
-      dhtValid = false;
+      now = millis();
+      dhtFailCount++;
+      if (dhtFailCount < MAX_READ_RETRIES) {
+        // Reintentar tras DHT_RETRY_MS en vez de bloquear con delay().
+        lastDhtRead = now - (DHT_INTERVAL_MS - DHT_RETRY_MS);
+      } else {
+        // Abandonar este ciclo; marcar inválido solo tras fallos repetidos.
+        dhtFailCount = 0;
+        dhtValid = false;
+        tempAlert = false;  // sin lectura válida no se alerta con datos viejos
+        humAlert = false;
+        tempAlertCount = 0;
+        humAlertCount = 0;
+      }
     }
   }
 
-  // MQ135: gas sensor voltage and Rs/Ro ratio (updates the stored values)
+  // MQ135: tensión del sensor de gas y cociente Rs/Ro (actualiza los valores guardados)
+  now = millis();
   if (now - lastGasRead >= GAS_INTERVAL_MS) {
     lastGasRead = now;
-    readMQ135(gasVoltage, gasRsRo);
+    if (readMQ135(gasVoltage, gasRsRo)) {
+      gasAlert = confirmAlert(gasRsRo < GAS_ALERT_RATIO,
+                              gasAlertCount, SENSOR_ALERT_CONFIRM);
+    } else {
+      gasAlert = false;  // lectura inválida: no alertar con datos falsos
+      gasAlertCount = 0;
+    }
   }
 
-  // Rotate the OLED value pair every DISPLAY_SWITCH_MS (only affects normal pages)
+  // Gestión común de las alertas: si cualquiera está activa se reproduce la
+  // secuencia de pitidos con un hueco entre repeticiones; si no, se apaga.
+  now = millis();
+  bool anyAlert = alertActive || gasAlert || tempAlert || humAlert;
+  if (anyAlert) {
+    if (!playing && (uint32_t)(now - lastSpeakerEnd) >= BEEP_GAP_MS) {
+      playSequence();
+    }
+  } else if (!testToneActive) {
+    // No hay alerta ni tono de prueba: apagar el altavoz.
+    stopSpeaker(now);
+  }
+
+  // Cambiar la pareja de valores de la OLED cada DISPLAY_SWITCH_MS (solo afecta a las páginas normales)
+  now = millis();
   if (now - lastPageSwitch >= DISPLAY_SWITCH_MS) {
     lastPageSwitch = now;
     displayPage ^= 1;
   }
 
-  // Refresh the OLED often so the noise alert can flash
-  if (now - lastDisplay >= DISPLAY_REFRESH_MS) {
+  // Refrescar la OLED: rápido para el parpadeo de las alertas y más lento en páginas normales.
+  now = millis();
+  uint32_t displayRefresh = anyAlert ? DISPLAY_REFRESH_ALERT_MS
+                                             : (OLED_SOLO_MIC ? 100 : DISPLAY_REFRESH_NORMAL_MS);
+  if (now - lastDisplay >= displayRefresh) {
     lastDisplay = now;
     updateDisplay();
   }
 
-  // Print all values together at the same moment
+  // Imprimir todos los valores juntos en el mismo momento
+  now = millis();
   if (now - lastPrint >= PRINT_INTERVAL_MS) {
     lastPrint = now;
 
-    Serial.printf("[%lu] Mic max=%-4d avg=%-4d p-p=%-4d -> lvl=%-4d (%.2fV) %s | ",
-                  (unsigned long)now, micMax, micAvg, micP2P, micLevel, micVoltage,
-                  alertActive ? "ALERT" : "ok");
+    Serial.printf("[%lu] Mic lvl=%-4d rms=%-4.1f avg=%-4.1f tope=%-4.1f p-p=%-4d raw[%d..%d] m=%d (%.3fV) %s | ",
+                  (unsigned long)now, micLevel, micRmsF,
+                  micAvg, (float)MIC_TOPE,
+                  micP2P, micMin, micMax, micMean,
+                  micVoltage, currentAlertLabel());
     if (dhtValid) {
       Serial.printf("Hum: %5.1f%% | Temp: %5.1f C | ", dhtHumidity, dhtTemperature);
     } else {
       Serial.printf("Hum: --    | Temp: --    | ");
     }
-    Serial.printf("Gas: %.2fV Rs/Ro: %.2f | Air: %s\n",
-                  gasVoltage, gasRsRo, airQualityLabel(gasRsRo));
+    if (isnan(gasRsRo)) {
+      Serial.printf("Gas: %.2fV Rs/Ro: -- | Air: %s\n",
+                    gasVoltage, airQualityLabel(gasRsRo));
+    } else {
+      Serial.printf("Gas: %.2fV Rs/Ro: %.2f | Air: %s\n",
+                    gasVoltage, gasRsRo, airQualityLabel(gasRsRo));
+    }
   }
 
   delay(1);
 }
 
 /**
- * @todo: Calibrate NOISE_THRESHOLD for your environment.
- * Watch the printed "max / avg / p-p" values: max must stay low in silence
- * and rise clearly when shouting/blowing. If silence already exceeds the
- * threshold, the average is always computed and may keep it triggering.
- *
- * @todo: Add LED indicator on built-in GPIO2 for visual noise level.
- *
- * @todo: Calibrate GAS_RO_CLEAN_AIR for the MQ135 after 24-48h burn-in.
+ * @brief Diagnóstico: comprueba si el pin del micrófono está flotando.
  */
+void micPullTest() {
+  const char* names[3] = { "libre", "pull-up", "pull-down" };
+  for (int mode = 0; mode < 3; mode++) {
+    if (mode == 0)      pinMode(VOLUME_SENSOR_PIN, INPUT);
+    else if (mode == 1) pinMode(VOLUME_SENSOR_PIN, INPUT_PULLUP);
+    else                pinMode(VOLUME_SENSOR_PIN, INPUT_PULLDOWN);
+    delay(30);
+
+    int mn = 4095, mx = 0;
+    uint32_t sum = 0, n = 0;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 120) {
+      int v = analogRead(VOLUME_SENSOR_PIN);
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+      sum += (uint32_t)v;
+      n++;
+    }
+    double mean = (n > 0) ? ((double)sum / (double)n) : 0.0;
+    Serial.printf("  %-9s: media=%.1f min=%d max=%d p-p=%d\n",
+                  names[mode], mean, mn, mx, mx - mn);
+  }
+  pinMode(VOLUME_SENSOR_PIN, INPUT);  // Restaurar el modo normal
+}
+
+/**
+ * @brief Diagnóstico: escanea los pines ADC1 (GPIO1..8) durante 100 ms cada uno.
+ * Sirve para localizar el micrófono si está conectado en un pin distinto al
+ * esperado. Hay que lanzarlo mientras suena un tono para ver qué pin responde.
+ */
+void scanAdcPins() {
+  Serial.println("Escaneo ADC GPIO1..8 (100 ms por pin):");
+  for (int pin = 1; pin <= 8; pin++) {
+    int mn = 4095, mx = 0;
+    uint32_t sum = 0, n = 0;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 100) {
+      int v = analogRead(pin);
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+      sum += (uint32_t)v;
+      n++;
+    }
+    double mean = (n > 0) ? ((double)sum / (double)n) : 0.0;
+    Serial.printf("  GPIO%d: media=%.1f min=%d max=%d p-p=%d\n",
+                  pin, mean, mn, mx, mx - mn);
+  }
+  pinMode(VOLUME_SENSOR_PIN, INPUT);  // Restaurar el pin del micrófono
+}
+
+/**
+ * @brief Confirma una alerta de sensor tras varias lecturas seguidas.
+ *
+ * Evita que un valor raro aislado (un glitch del DHT11 o del MQ135) enciña
+ * la alarma. Mientras la condición se mantiene, el contador sube hasta
+ * "needed"; en cuanto una lectura vuelve al rango normal, se limpia.
+ *
+ * @param outOfRange Verdadero si la lectura actual está fuera de rango
+ * @param count Contador de lecturas seguidas (se modifica)
+ * @param needed Lecturas seguidas necesarias para confirmar
+ * @return Verdadero si la alerta está confirmada
+ */
+bool confirmAlert(bool outOfRange, uint8_t &count, uint8_t needed) {
+  if (outOfRange) {
+    if (count < needed) {
+      count++;
+    }
+  } else {
+    count = 0;
+  }
+  return count >= needed;
+}
+
+/**
+ * @brief Devuelve una etiqueta corta de la alerta activa de mayor prioridad.
+ * Se usa en el puerto serie para indicar qué sensor ha disparado la alarma.
+ */
+const char* currentAlertLabel() {
+  if (alertActive) return "NOISE";
+  if (gasAlert)    return "GAS";
+  if (tempAlert)   return "TEMP";
+  if (humAlert)    return "HUM";
+  return "ok";
+}
+
+/**
+ * @brief Diagnóstico: mide 200 ms de muestras crudas del micrófono.
+ * Imprime mínimo, máximo, media y pico a pico. Sirve para comprobar el nivel
+ * de continua del módulo, el ruido de fondo y si el pin responde al sonido.
+ */
+void printMicRawReport() {
+  int mn = 4095;
+  int mx = 0;
+  uint32_t sum = 0;
+  uint32_t n = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 200) {
+    int v = analogRead(VOLUME_SENSOR_PIN);
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+    sum += (uint32_t)v;
+    n++;
+  }
+  double mean = (n > 0) ? ((double)sum / (double)n) : 0.0;
+  Serial.printf("ADC crudo GPIO%d: min=%d max=%d media=%.1f p-p=%d muestras=%lu\n",
+                VOLUME_SENSOR_PIN, mn, mx, mean, mx - mn, (unsigned long)n);
+}
+
+/**
+ * @brief Pitido corto a una frecuencia y durante un tiempo determinados.
+ * @param hz Frecuencia en hercios
+ * @param ms Duración en milisegundos
+ */
+void playTone(uint32_t hz, uint32_t ms) {
+  ledcWriteTone(SPK_CH, hz);
+  delay(ms);
+  ledcWriteTone(SPK_CH, 0);
+}
+
+/**
+ * @brief Detiene la secuencia de pitidos en curso.
+ * @param now Marca de tiempo actual
+ */
+void stopSpeaker(uint32_t now) {
+  ledcWriteTone(SPK_CH, 0);
+  playing = false;
+  lastSpeakerEnd = now;
+}
+
+/**
+ * @brief Checks if the microphone should be muted during speaker playback and gap.
+ * @param now Current millis timestamp
+ * @return true if the microphone should be muted
+ */
+bool micMuted(uint32_t now) {
+  return (now - lastSpeakerEnd) < BEEP_GAP_MS;
+}

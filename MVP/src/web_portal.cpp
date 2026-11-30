@@ -191,6 +191,13 @@ static void handleForgetWiFi() {
   ESP.restart();
 }
 
+static void handleAlerts() {
+  JsonDocument doc;
+  JsonArray alerts = doc["alerts"].to<JsonArray>();
+  // Placeholder: will be populated by main.cpp when alert system is implemented
+  sendJson(doc);
+}
+
 static void configureWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/networks", HTTP_GET, handleNetworks);
@@ -198,6 +205,7 @@ static void configureWebServer() {
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/info", HTTP_GET, handleInfo);
   server.on("/sensors", HTTP_GET, handleSensors);
+  server.on("/alerts", HTTP_GET, handleAlerts);
   server.on("/forget", HTTP_POST, handleForgetWiFi);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
 }

@@ -203,6 +203,37 @@ a { color: var(--accent); }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; animation: fadeIn .15s ease; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* ===================== ALERTS TERMINAL ===================== */
+.alerts-terminal {
+    background: #0d0d0d;
+    color: #ff6b6b;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 16px;
+    font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+    font-size: 0.85rem;
+    line-height: 1.6;
+    min-height: 300px;
+    max-height: 500px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.alerts-terminal.empty::before {
+    content: 'No alerts yet...';
+    color: #555;
+    font-style: italic;
+}
+.alert-entry {
+    margin: 4px 0;
+    padding: 2px 8px;
+    border-left: 3px solid #ff6b6b;
+    background: rgba(255, 107, 107, 0.05);
+}
+.alert-time { color: #888; margin-right: 8px; }
+.alert-type { color: #ffaa00; font-weight: bold; }
+.alert-message { color: #ff6b6b; }
 </style>
 <script>
 /* Tema: se aplica antes de pintar la página (sin parpadeo) y se recuerda entre visitas. */
@@ -247,6 +278,8 @@ document.addEventListener('DOMContentLoaded', function () {
         aria-controls="panel-data" onclick="switchTab('data')">Data</button>
     <button role="tab" id="tab-network" aria-selected="false"
         aria-controls="panel-network" onclick="switchTab('network')">Network</button>
+    <button role="tab" id="tab-alerts" aria-selected="false"
+        aria-controls="panel-alerts" onclick="switchTab('alerts')">Alerts</button>
 </div>
 
 <!-- ============ DATA TAB PANEL ============ -->
@@ -378,6 +411,16 @@ document.addEventListener('DOMContentLoaded', function () {
     <button type="button" class="danger" onclick="forgetWiFi()">Forget Wi-Fi</button>
 </section>
 
+</div> <!-- end panel-network -->
+
+<!-- ============ ALERTS TAB PANEL ============ -->
+<div id="panel-alerts" class="tab-panel" role="tabpanel" aria-labelledby="tab-alerts">
+    <section class="card">
+        <h2>Alerts Log</h2>
+        <div id="alertsTerminal" class="alerts-terminal empty"></div>
+    </section>
+</div>
+
 <script>
 /* ---- MODO DEMO: solo si abres el archivo directamente en el navegador (file://).
         En el ESP32 se usan los endpoints reales:
@@ -441,17 +484,28 @@ function showNetworkView(connected) {
 function switchTab(name) {
     const dataTab = document.getElementById('tab-data');
     const networkTab = document.getElementById('tab-network');
+    const alertsTab = document.getElementById('tab-alerts');
     const dataPanel = document.getElementById('panel-data');
     const networkPanel = document.getElementById('panel-network');
+    const alertsPanel = document.getElementById('panel-alerts');
 
+    // Reset all
+    [dataTab, networkTab, alertsTab].forEach(t => {
+        t.classList.remove('active'); t.setAttribute('aria-selected', 'false');
+    });
+    [dataPanel, networkPanel, alertsPanel].forEach(p => p.classList.remove('active'));
+
+    // Activate selected
     if (name === 'data') {
         dataTab.classList.add('active'); dataTab.setAttribute('aria-selected', 'true');
-        networkTab.classList.remove('active'); networkTab.setAttribute('aria-selected', 'false');
-        dataPanel.classList.add('active'); networkPanel.classList.remove('active');
-    } else {
+        dataPanel.classList.add('active');
+    } else if (name === 'network') {
         networkTab.classList.add('active'); networkTab.setAttribute('aria-selected', 'true');
-        dataTab.classList.remove('active'); dataTab.setAttribute('aria-selected', 'false');
-        networkPanel.classList.add('active'); dataPanel.classList.remove('active');
+        networkPanel.classList.add('active');
+    } else if (name === 'alerts') {
+        alertsTab.classList.add('active'); alertsTab.setAttribute('aria-selected', 'true');
+        alertsPanel.classList.add('active');
+        refreshAlerts();
     }
 }
 
@@ -599,6 +653,35 @@ async function refreshSensors() {
     }
 }
 
+async function refreshAlerts() {
+    try {
+        const data = await api('/alerts');
+        const terminal = document.getElementById('alertsTerminal');
+        if (!terminal) return;
+
+        if (data && data.alerts && data.alerts.length > 0) {
+            terminal.classList.remove('empty');
+            terminal.innerHTML = data.alerts.map(a => `
+                <div class="alert-entry">
+                    <span class="alert-time">[${a.time}]</span>
+                    <span class="alert-type">${a.type}:</span>
+                    <span class="alert-message">${a.message}</span>
+                </div>
+            `).join('');
+            terminal.scrollTop = terminal.scrollHeight;
+        } else {
+            terminal.classList.add('empty');
+            terminal.innerHTML = '';
+        }
+    } catch (error) {
+        const terminal = document.getElementById('alertsTerminal');
+        if (terminal) {
+            terminal.classList.add('empty');
+            terminal.innerHTML = '';
+        }
+    }
+}
+
 async function refreshInfo() {
     try {
         const d = await api('/info');
@@ -644,8 +727,10 @@ async function forgetWiFi() {
     if (state !== 'connected') scanNetworks();
     refreshInfo();
     refreshSensors();
+    refreshAlerts();
     setInterval(refreshInfo, 3000);
     setInterval(refreshSensors, 3000);
+    setInterval(refreshAlerts, 5000);
     setInterval(refreshStatus, 10000);
 })();
 </script>
