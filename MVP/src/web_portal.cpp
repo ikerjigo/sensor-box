@@ -19,6 +19,7 @@
 
 #include "web_portal.h"
 #include "web_page.h"
+#include "alert_log.h"
 
 // ---------------------------------------------------------------------------
 // Sensor state owned by main.cpp
@@ -194,7 +195,16 @@ static void handleForgetWiFi() {
 static void handleAlerts() {
   JsonDocument doc;
   JsonArray alerts = doc["alerts"].to<JsonArray>();
-  // Placeholder: will be populated by main.cpp when alert system is implemented
+
+  AlertEntry entries[ALERT_LOG_MAX];
+  size_t count = alertLogGet(entries, ALERT_LOG_MAX);
+  for (size_t i = 0; i < count; i++) {
+    JsonObject entry = alerts.add<JsonObject>();
+    entry["time"] = entries[i].time;
+    entry["type"] = entries[i].type;
+    entry["message"] = entries[i].message;
+  }
+
   sendJson(doc);
 }
 

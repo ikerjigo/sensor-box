@@ -1,8 +1,8 @@
 /**
  * ESP32-S3 Sensor Box: Microphone + DHT11 + MQ135 + Speaker + OLED
- * - Analog microphone (electret) on GPIO4
- * - DHT11 temperature/humidity on GPIO16 (Adafruit DHT library)
- * - MQ135 gas sensor (AO via voltage divider) on GPIO18
+ * - Analog microphone (electret) on GPIO7
+ * - DHT11 temperature/humidity on GPIO15 (tolerant custom reader)
+ * - MQ135 gas sensor (AO via voltage divider) on GPIO17
  * - PWM speaker on GPIO13
  * - I2C OLED display (SSD1306 128x64): SDA on GPIO10, SCL on GPIO9
  *
@@ -16,15 +16,17 @@
 
 #include <Arduino.h>
 #include <Wire.h>
-#include <DHT.h>
+
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <WiFi.h>
 #include "web_portal.h"
+#include "alert_log.h"
 
 /** Forward declarations */
 void micPullTest();
 void scanAdcPins();
+void scanDhtPins();
 void playTone(uint32_t hz, uint32_t ms);
 bool confirmAlert(bool outOfRange, uint8_t &count, uint8_t needed);
 const char* currentAlertLabel();
@@ -32,9 +34,9 @@ void stopSpeaker(uint32_t now);
 bool micMuted(uint32_t now);
 
 /** Definición de pines */
-#define VOLUME_SENSOR_PIN 4   // Entrada ADC del módulo de micrófono electret
-#define TEMP_HUMIDITY_PIN 6   // Pin de datos del DHT11
-#define GAS_SENSOR_PIN 5      // Entrada ADC del MQ135 (módulo Flying-Fish, pin AO).
+#define VOLUME_SENSOR_PIN 7   // Entrada ADC del módulo de micrófono electret
+#define TEMP_HUMIDITY_PIN 15  // Pin de datos del DHT11
+#define GAS_SENSOR_PIN 17      // Entrada ADC del MQ135 (módulo Flying-Fish, pin AO).
                               // IMPORTANTE: debe ser un pin ADC1 (GPIO1..10). Antes estaba en
                               // GPIO18, que es ADC2, y ADC2 no es fiable con la WiFi activa
                               // (lecturas a 0 o erróneas). Hay que mover el cable del divisor a GPIO5.
@@ -62,7 +64,7 @@ bool micMuted(uint32_t now);
  * Detección de ruido: constantes internas. Los ajustes principales (MIC_TOPE,
  * MIC_TOPE_MARGEN, MIC_LECTURA_MS y MIC_BLOQUE_MS) están arriba del todo.
  */
-#define MIC_TOPE          600.0f  // TOPE: nivel a partir del cual pita (cuentas RMS del ADC)
+#define MIC_TOPE          800.0f  // TOPE: nivel a partir del cual pita (cuentas RMS del ADC)
 #define MIC_TOPE_MARGEN    5.0f  // Una media hasta este valor POR DEBAJO del tope se sube al tope
 #define MIC_LECTURA_MS      20   // Duración de cada lectura del micrófono (ms)
 #define MIC_BLOQUE_MS      100   // Cada cuántos ms se cierra un bloque y se decide (múltiplo de MIC_LECTURA_MS)
@@ -95,9 +97,9 @@ bool micMuted(uint32_t now);
  * Ajústalos a tu entorno.
  */
 #define TEMP_HIGH_C     30.0f   // Temperatura máxima antes de alertar (ºC)
-#define TEMP_LOW_C       5.0f   // Temperatura mínima antes de alertar (ºC)
+#define TEMP_LOW_C       1.0f   // Temperatura mínima antes de alertar (ºC)
 #define HUM_HIGH_PCT    70.0f   // Humedad máxima antes de alertar (%)
-#define HUM_LOW_PCT     20.0f   // Humedad mínima antes de alertar (%)
+#define HUM_LOW_PCT     1.0f   // Humedad mínima antes de alertar (%)
 #define GAS_ALERT_RATIO  0.20f  // Rs/Ro por debajo del cual se alerta (aire "Worse")
 
 /** Sequence limits */
@@ -126,13 +128,21 @@ const uint8_t SENSOR_ALERT_CONFIRM = 2;  // Sensor alert confirmations needed
 #define OLED_SOLO_MIC 0
 
 /** DHT sensor type */
-#define DHT_TYPE DHT11
+#define DHT_TYPE 11
+
+#define DHT_ERR_OK 0
+#define DHT_ERR_NO_START_LOW -1
+#define DHT_ERR_NO_START_HIGH -2
+#define DHT_ERR_NO_BIT_LOW -3
+#define DHT_ERR_NO_BIT_HIGH -4
+#define DHT_ERR_CHECKSUM -5
+#define DHT_ERR_RANGE -6
 
 /** LEDC channel for speaker (ESP32 Arduino core v2 API) */
 #define SPK_CH 0
 
-/** DHT sensor instance - uses direct bit-banging for ESP32 */
-DHT dht(TEMP_HUMIDITY_PIN, DHT_TYPE);
+int lastDhtError = DHT_ERR_OK;
+uint8_t lastDhtBytes[5] = {0, 0, 0, 0, 0};
 
 /** OLED display instance */
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
@@ -294,7 +304,7 @@ void setup() {
 
   spkInit();
 
-  dht.begin();
+
 
   Serial.print("DHT11 warming up... ");
   delay(2000);
@@ -317,6 +327,7 @@ struct MicWindow {
   float rmsLow;     // RMS de la banda grave sin reforzar (diagnóstico)
   float rmsHigh;    // RMS de la banda aguda (diagnóstico)
   uint32_t sampleRate; // Frecuencia de muestreo real conseguida, en Hz (diagnóstico)
+  bool saturated;   // Lectura rail-a-rail: entrada saturada o fuera de rango
 };
 
 /**
@@ -405,36 +416,135 @@ MicWindow readMicWindow() {
   result.rmsHigh = (float)sqrt(sumSqHigh / (double)MIC_WINDOW_SAMPLES);
   result.sampleRate = (elapsedUs > 0)
       ? (uint32_t)((uint64_t)MIC_WINDOW_SAMPLES * 1000000ULL / elapsedUs) : 0;
+  result.saturated = (minValue <= 10 && maxValue >= 4085) ||
+                     (result.peakToPeak >= 4000);
 
   return result;
 }
 
-/**
- * @brief Lee el DHT11 una vez, forzando una lectura real del sensor.
- * Devuelve true si todo va bien y false si falla. La planificación de los
- * reintentos la hace loop(), así que esta función nunca se bloquea mucho.
- * @param humidity parámetro de salida con la humedad
- * @param temperature parámetro de salida con la temperatura
- * @return true si la lectura es correcta, false en caso contrario
- */
-bool readDHT(float& humidity, float& temperature) {
-  // DHT::read(true) fuerza la lectura real; readHumidity() y readTemperature()
-  // devuelven después el valor en caché. Sin forzar, la librería Adafruit
-  // devuelve el resultado anterior durante hasta 2 s, de modo que reintentar
-  // en un bucle rápido seguiría devolviendo el mismo fallo.
-  if (!dht.read(true)) {
+const char* dhtErrorText(int error) {
+  switch (error) {
+    case DHT_ERR_OK: return "OK";
+    case DHT_ERR_NO_START_LOW: return "no start low";
+    case DHT_ERR_NO_START_HIGH: return "no start high (pull-up 4k7?)";
+    case DHT_ERR_NO_BIT_LOW: return "no bit low";
+    case DHT_ERR_NO_BIT_HIGH: return "no bit high";
+    case DHT_ERR_CHECKSUM: return "checksum";
+    case DHT_ERR_RANGE: return "out of range";
+    default: return "unknown";
+  }
+}
+
+bool waitDhtPin(uint8_t pin, uint8_t state, uint32_t timeoutUs) {
+  uint32_t start = micros();
+  while ((micros() - start) < timeoutUs) {
+    if (digitalRead(pin) == state) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool readDhtPinEx(uint8_t pin, uint16_t wakeMs, bool dht22,
+                  float& humidity, float& temperature) {
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, HIGH);
+  delay(2);
+  digitalWrite(pin, LOW);
+  delay(wakeMs);
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(40);
+
+  if (!waitDhtPin(pin, LOW, 20000)) {
+    lastDhtError = DHT_ERR_NO_START_LOW;
+    return false;
+  }
+  if (!waitDhtPin(pin, HIGH, 1000)) {
+    lastDhtError = DHT_ERR_NO_START_HIGH;
+    return false;
+  }
+  if (!waitDhtPin(pin, LOW, 1000)) {
+    lastDhtError = DHT_ERR_NO_BIT_LOW;
     return false;
   }
 
-  float h = dht.readHumidity();
-  float t = dht.readTemperature();
-  if (isnan(h) || isnan(t)) {
+  uint8_t data[5] = {0, 0, 0, 0, 0};
+  for (uint8_t i = 0; i < 40; i++) {
+    if (!waitDhtPin(pin, HIGH, 1000)) {
+      lastDhtError = DHT_ERR_NO_BIT_HIGH;
+      return false;
+    }
+    uint32_t start = micros();
+    if (!waitDhtPin(pin, LOW, 1000)) {
+      lastDhtError = DHT_ERR_NO_BIT_LOW;
+      return false;
+    }
+    if ((micros() - start) > 50) {
+      data[i / 8] |= (1 << (7 - (i % 8)));
+    }
+  }
+
+  memcpy(lastDhtBytes, data, sizeof(data));
+  if (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 && data[4] == 0) {
+    lastDhtError = DHT_ERR_RANGE;
+    return false;
+  }
+  if (((data[0] + data[1] + data[2] + data[3]) & 0xFF) != data[4]) {
+    lastDhtError = DHT_ERR_CHECKSUM;
+    return false;
+  }
+
+  float h;
+  float t;
+  if (dht22) {
+    uint16_t rawH = ((uint16_t)data[0] << 8) | data[1];
+    uint16_t rawT = ((uint16_t)data[2] << 8) | data[3];
+    h = rawH / 10.0f;
+    t = (rawT & 0x8000) ? -((rawT & 0x7FFF) / 10.0f) : (rawT / 10.0f);
+  } else {
+    h = data[0] + data[1] / 10.0f;
+    t = data[2] + data[3] / 10.0f;
+  }
+  if (h > 100.0f || t < -40.0f || t > 80.0f) {
+    lastDhtError = DHT_ERR_RANGE;
     return false;
   }
 
   humidity = h;
   temperature = t;
+  lastDhtError = DHT_ERR_OK;
   return true;
+}
+
+bool readDhtPin(uint8_t pin, float& humidity, float& temperature) {
+  return readDhtPinEx(pin, 20, false, humidity, temperature);
+}
+
+void scanDhtPins() {
+  const uint8_t pins[] = {4, 5, 6, 12, 15, 16, 17, 18};
+  Serial.println("Escaneando pines DHT11/DHT22...");
+  for (uint8_t pin : pins) {
+    float h, t;
+    bool ok = readDhtPinEx(pin, 20, false, h, t);
+    const char* type = "DHT11";
+    if (!ok) {
+      ok = readDhtPinEx(pin, 1, true, h, t);
+      type = "DHT22";
+    }
+    if (ok) {
+      Serial.printf("GPIO%d %s OK: Hum=%.1f%% Temp=%.1f C\n", pin, type, h, t);
+    } else {
+      Serial.printf("GPIO%d err %d: %s bytes %02X %02X %02X %02X %02X\n",
+                    pin, lastDhtError, dhtErrorText(lastDhtError),
+                    lastDhtBytes[0], lastDhtBytes[1], lastDhtBytes[2],
+                    lastDhtBytes[3], lastDhtBytes[4]);
+    }
+    delay(600);
+  }
+}
+
+bool readDHT(float& humidity, float& temperature) {
+  return readDhtPin(TEMP_HUMIDITY_PIN, humidity, temperature);
 }
 
 /**
@@ -620,7 +730,10 @@ void loop() {
       if (ok) {
         Serial.printf("DHT11 OK: Hum=%.1f%% Temp=%.1f C\n", h, t);
       } else {
-        Serial.println("DHT11: fallo de lectura");
+        Serial.printf("DHT11: fallo de lectura (err %d: %s) bytes %02X %02X %02X %02X %02X\n",
+                      lastDhtError, dhtErrorText(lastDhtError),
+                      lastDhtBytes[0], lastDhtBytes[1], lastDhtBytes[2],
+                      lastDhtBytes[3], lastDhtBytes[4]);
       }
     } else if (c == 'a' || c == 'A') {
       Serial.println("Autotest: secuencia de alarma (600-1000 Hz)");
@@ -636,8 +749,13 @@ void loop() {
       if (ok) {
         Serial.printf("DHT11 sin WiFi OK: Hum=%.1f%% Temp=%.1f C\n", h, t);
       } else {
-        Serial.println("DHT11 sin WiFi: fallo de lectura");
+        Serial.printf("DHT11 sin WiFi: fallo de lectura (err %d: %s) bytes %02X %02X %02X %02X %02X\n",
+                      lastDhtError, dhtErrorText(lastDhtError),
+                      lastDhtBytes[0], lastDhtBytes[1], lastDhtBytes[2],
+                      lastDhtBytes[3], lastDhtBytes[4]);
       }
+    } else if (c == 'y' || c == 'Y') {
+      scanDhtPins();
     }
   }
 
@@ -677,7 +795,17 @@ void loop() {
     bool micReady = (uint32_t)(now - bootTime) >= MIC_WARMUP_MS;
     bool muted = micMuted(now);
 
-    if (muted || !micReady) {
+    if (window.saturated) {
+      micState = "saturado";
+      micLevel = 0;
+      micAvg = 0;
+      micPeakHold = 0;
+      alarmLatched = false;
+      micBlockSum = 0.0f;
+      micBlockMax = 0.0f;
+      micBlockCount = 0;
+      micBlockOver = false;
+    } else if (muted || !micReady) {
       // Durante el calentamiento, o mientras suena el altavoz (y su cola), el
       // micro no vale: se descarta el bloque en curso para no mezclar lecturas.
       micState = micReady ? "altavoz" : "calentando";
@@ -794,6 +922,35 @@ void loop() {
     }
   }
 
+  // Registrar cada alerta en el momento en que se dispara (flanco de subida),
+  // que es cuando también aparece en la OLED. Se evita repetir el mismo aviso
+  // mientras la condición sigue activa.
+  static bool prevNoise = false;
+  static bool prevGas = false;
+  static bool prevTemp = false;
+  static bool prevHum = false;
+  char detail[56];
+  if (alertActive && !prevNoise) {
+    snprintf(detail, sizeof(detail), "Nivel %d / tope %d", micLevel, (int)(MIC_TOPE + 0.5f));
+    alertLogAdd("NOISE", detail);
+  }
+  if (gasAlert && !prevGas) {
+    snprintf(detail, sizeof(detail), "Rs/Ro %.2f", gasRsRo);
+    alertLogAdd("GAS", detail);
+  }
+  if (tempAlert && !prevTemp) {
+    snprintf(detail, sizeof(detail), "Temp %.1f C", dhtTemperature);
+    alertLogAdd("TEMP", detail);
+  }
+  if (humAlert && !prevHum) {
+    snprintf(detail, sizeof(detail), "Hum %.1f %%", dhtHumidity);
+    alertLogAdd("HUM", detail);
+  }
+  prevNoise = alertActive;
+  prevGas = gasAlert;
+  prevTemp = tempAlert;
+  prevHum = humAlert;
+
   // Gestión común de las alertas: si cualquiera está activa se reproduce la
   // secuencia de pitidos con un hueco entre repeticiones; si no, se apaga.
   now = millis();
@@ -828,11 +985,11 @@ void loop() {
   if (now - lastPrint >= PRINT_INTERVAL_MS) {
     lastPrint = now;
 
-    Serial.printf("[%lu] Mic lvl=%-4d rms=%-4.1f avg=%-4.1f tope=%-4.1f p-p=%-4d raw[%d..%d] m=%d (%.3fV) %s | ",
+    Serial.printf("[%lu] Mic lvl=%-4d rms=%-4.1f avg=%-4.1f tope=%-4.1f p-p=%-4d raw[%d..%d] m=%d (%.3fV) %s %s | ",
                   (unsigned long)now, micLevel, micRmsF,
                   micAvg, (float)MIC_TOPE,
                   micP2P, micMin, micMax, micMean,
-                  micVoltage, currentAlertLabel());
+                  micVoltage, micState, currentAlertLabel());
     if (dhtValid) {
       Serial.printf("Hum: %5.1f%% | Temp: %5.1f C | ", dhtHumidity, dhtTemperature);
     } else {
@@ -978,8 +1135,11 @@ void playTone(uint32_t hz, uint32_t ms) {
  */
 void stopSpeaker(uint32_t now) {
   ledcWriteTone(SPK_CH, 0);
-  playing = false;
-  lastSpeakerEnd = now;
+  if (playing) {
+    playing = false;
+    lastSpeakerEnd = now;
+  }
+  testToneActive = false;
 }
 
 /**
@@ -988,5 +1148,8 @@ void stopSpeaker(uint32_t now) {
  * @return true if the microphone should be muted
  */
 bool micMuted(uint32_t now) {
-  return (now - lastSpeakerEnd) < BEEP_GAP_MS;
+  if (playing) {
+    return true;
+  }
+  return (uint32_t)(now - lastSpeakerEnd) < SPEAKER_GUARD_MS;
 }

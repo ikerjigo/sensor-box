@@ -480,6 +480,19 @@ function showNetworkView(connected) {
     if (statusCard) statusCard.style.display = connected ? '' : 'none';
 }
 
+/* ---- Alerts polling (only while the Alerts tab is open) ---- */
+let alertsTimer = null;
+let lastAlertsSig = '';
+
+function startAlertsPolling() {
+    refreshAlerts();
+    if (!alertsTimer) alertsTimer = setInterval(refreshAlerts, 1000);
+}
+
+function stopAlertsPolling() {
+    if (alertsTimer) { clearInterval(alertsTimer); alertsTimer = null; }
+}
+
 /* Tab switching */
 function switchTab(name) {
     const dataTab = document.getElementById('tab-data');
@@ -505,7 +518,9 @@ function switchTab(name) {
     } else if (name === 'alerts') {
         alertsTab.classList.add('active'); alertsTab.setAttribute('aria-selected', 'true');
         alertsPanel.classList.add('active');
-        refreshAlerts();
+        startAlertsPolling();
+    } else {
+        stopAlertsPolling();
     }
 }
 
@@ -659,9 +674,14 @@ async function refreshAlerts() {
         const terminal = document.getElementById('alertsTerminal');
         if (!terminal) return;
 
-        if (data && data.alerts && data.alerts.length > 0) {
+        const alerts = (data && data.alerts) ? data.alerts : [];
+        const sig = JSON.stringify(alerts);
+        if (sig === lastAlertsSig) return;  // nothing new, keep scroll position
+        lastAlertsSig = sig;
+
+        if (alerts.length > 0) {
             terminal.classList.remove('empty');
-            terminal.innerHTML = data.alerts.map(a => `
+            terminal.innerHTML = alerts.map(a => `
                 <div class="alert-entry">
                     <span class="alert-time">[${a.time}]</span>
                     <span class="alert-type">${a.type}:</span>
@@ -674,11 +694,7 @@ async function refreshAlerts() {
             terminal.innerHTML = '';
         }
     } catch (error) {
-        const terminal = document.getElementById('alertsTerminal');
-        if (terminal) {
-            terminal.classList.add('empty');
-            terminal.innerHTML = '';
-        }
+        /* keep the last known log if the request fails */
     }
 }
 
@@ -727,10 +743,8 @@ async function forgetWiFi() {
     if (state !== 'connected') scanNetworks();
     refreshInfo();
     refreshSensors();
-    refreshAlerts();
     setInterval(refreshInfo, 3000);
     setInterval(refreshSensors, 3000);
-    setInterval(refreshAlerts, 5000);
     setInterval(refreshStatus, 10000);
 })();
 </script>
